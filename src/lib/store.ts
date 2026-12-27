@@ -38,6 +38,7 @@ import {
   type SignInState,
   type ThinkingEffort,
 } from "@shared/types";
+import type { DockSummary } from "@shared/docks";
 import { type Pages, type TasksPage, withNewer } from "@shared/pages";
 import type { SavedTile } from "@shared/tiles";
 import { create } from "zustand";
@@ -46,7 +47,7 @@ import { lockBrowserData } from "./browserData";
 import { proofMarker } from "./browserProof";
 import { openBrowserData, redeemLaunchKey, takeLaunchKeyFromHash } from "./browserSession";
 import { checkAttachmentSizes, clearAttachmentCache, sendDraft } from "./attachments";
-import { ConversationCache, dockDraftKey } from "./conversationCache";
+import { ConversationCache, dockDraftKey, dockDraftKeys, withoutOldest } from "./conversationCache";
 import type { ScreenSight } from "@shared/screen";
 import { askedHere, dockFocus, useDockHere } from "./dock-link";
 import { connectEvents, disconnectEvents, inBootstrap, inChat, readWithEvents, withEvents } from "./events";
@@ -186,6 +187,8 @@ interface State {
   removeProject: (id: string) => void;
   replaceProjects: (projects: Project[]) => void;
   removeDockDraft: (dockId: string) => void;
+  /** Every dock there is. What was typed on one that is gone is forgotten here too. */
+  listDocks: () => Promise<DockSummary[]>;
   removeChat: (chatId: string) => void;
   removeChats: (chatIds: string[]) => void;
   upsertChat: (chat: Chat) => void;
@@ -212,6 +215,8 @@ export function registerLogoutCleanup(fn: () => void): () => void {
 
 /** Conversations on screen, with how many places show each of them. */
 const shownChats = new Map<string, number>();
+/** Conversations that were on screen before, the one that was left last at the end. */
+const leftChats = new Set<string>();
 
 /** Keeps a conversation current while it is on screen. Returns how to stop. */
 export function showChat(chatId: string): () => void {
@@ -219,7 +224,11 @@ export function showChat(chatId: string): () => void {
   return () => {
     const left = (shownChats.get(chatId) ?? 1) - 1;
     if (left) shownChats.set(chatId, left);
-    else shownChats.delete(chatId);
+    else {
+      shownChats.delete(chatId);
+      leftChats.delete(chatId);
+      leftChats.add(chatId);
+    }
   };
 }
 
@@ -281,6 +290,8 @@ export const useApp = create<State>((set, get) => {
         }
       });
       await Promise.all(workers);
+      // A dock may have been deleted while no event could say so.
+      if (dockDraftKeys(get()).length) await get().listDocks().catch(() => undefined);
       return true;
     } catch (err) {
       if (outdated()) return true;
@@ -554,6 +565,12 @@ export const useApp = create<State>((set, get) => {
           messages: { ...s.messages, ...read.messages },
           chats: s.chats.some((c) => c.id === chatId) ? s.chats.map((c) => (c.id === chatId ? chat : c)) : [chat, ...s.chats],
         }));
+        // A long session would otherwise keep every chat it opened. One that is in use or waits for the person stays.
+        set((s) => {
+          const kept = new Set([chatId, s.voiceFor, ...shownChats.keys(), ...s.chats.filter((c) => c.running || c.waiting).map((c) => c.id)]);
+          const age = [...leftChats];
+          return withoutOldest(s, Object.keys(s.messages).filter((id) => !kept.has(id)).sort((a, b) => age.indexOf(a) - age.indexOf(b)));
+        });
         return true;
       } catch (err) {
         if (!valid() || get().status === "locked") return false;
@@ -752,6 +769,15 @@ export const useApp = create<State>((set, get) => {
       return { projects, ...cache.remove(s, s.projects.filter(p => !ids.has(p.id)).map(p => `new:${p.id}`)) };
     }),
     removeDockDraft: id => set(s => cache.remove(s, [dockDraftKey(id)])),
+    listDocks: async () => {
+      const epoch = sessionEpoch;
+      // A dock made while the list is on its way isn't in it, so only what was typed before that is compared.
+      const typed = dockDraftKeys(get());
+      const { docks } = await api.listDocks();
+      const there = new Set(docks.map(({ id }) => dockDraftKey(id)));
+      if (epoch === sessionEpoch) set(s => cache.remove(s, typed.filter(key => !there.has(key))));
+      return docks;
+    },
     removeChat: id => set(s => ({ ...cache.remove(s, [id]), chats: s.chats.filter(c => c.id !== id) })),
     removeChats: ids => {
       const idSet = new Set(ids);

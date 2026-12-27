@@ -278,6 +278,8 @@ it("a change during a reconnect does not keep the rest of an old list", async t 
   const artifact = id => ({ id, chatId: chat.id, name: id + ".txt" });
   set({ chats: [chat, gone, renamed], artifacts: [artifact("art_gone")] });
   app().setDraft(made.id, "typed at once");
+  for (const id of ["dock_kept", "dock_gone"]) app().setDraft("dock:" + id, "typed there");
+  t.mock.method(api, "listDocks", async () => ({ docks: [{ id: "dock_kept" }] }));
   source.onopen();
   const send = event => source.onmessage({ data: JSON.stringify(event) });
   send({ type: "chat.upsert", chat: { ...renamed, title: "After" } });
@@ -296,6 +298,9 @@ it("a change during a reconnect does not keep the rest of an old list", async t 
   assert.deepEqual(app().artifacts.map(a => a.id), ["art_new", "art_kept"]);
   assert.equal(app().drafts[fresh.id], "typed text");
   assert.equal(app().drafts[made.id], "typed at once");
+  await waitUntil(() => !app().drafts["dock:dock_gone"]);
+  assert.equal(app().drafts["dock:dock_gone"], undefined, "a dock deleted meanwhile takes its unsent text along");
+  assert.equal(app().drafts["dock:dock_kept"], "typed there");
   assert.deepEqual([app().pages.calendar.revision, app().pages.inbox.revision], [3, 2], "the newer one of each page");
   assert.equal(app().setup.done, true, "no event tells about the setup, so a change made here stays");
 });
@@ -360,6 +365,43 @@ it("a reconnect reads the chat on screen again in place and leaves the others fo
   assert.equal(app().loaded[other.id], undefined);
   assert.equal(await app().loadChat(other.id), true);
   assert.equal(app().messages[other.id][0].text, "new");
+});
+
+it("a long session forgets the oldest chats it no longer shows, and reads them again when they are opened", async t => {
+  const ids = ["old", "running", "spoken", "small", "recent", "shown", "opened"].map(name => `chat_${name}`);
+  const [old, running, spoken, small, recent, shown, opened] = ids;
+  const text = id => (id === small ? "a few words" : "x".repeat(4_000_000)) + id;
+  const reads = [];
+  t.mock.method(api, "getChat", async id => { reads.push(id); return { chat: { id, projectId: null, running: id === running }, messages: [{ id: `msg_${id}`, chatId: id, role: "user", text: text(id) }] }; });
+  app().applyBootstrap({ ...boot(), chats: ids.map(id => ({ id, projectId: null, running: id === running })) });
+  app().setDraft(old, "unsent");
+  for (const id of ids.slice(0, 5)) {
+    const leave = showChat(id);
+    await app().loadChat(id);
+    leave();
+  }
+  set({ voiceFor: spoken });
+  const kept = () => ids.filter(id => app().loaded[id]);
+  assert.deepEqual(kept(), ids.slice(0, 5), "below the limit everything stays");
+  t.after([showChat(shown), showChat(opened)].reduce((a, b) => () => { a(); b(); }));
+  await app().loadChat(shown);
+  assert.deepEqual(kept(), ids.slice(0, 6));
+  // Left, but only a moment ago.
+  for (const id of [old, recent]) showChat(id)();
+  set(s => ({ voiceFor: null, messages: { ...s.messages, [spoken]: [...s.messages[spoken], { id: "msg_reply", text: "spoken since" }] } }));
+  await app().loadChat(opened);
+  assert.deepEqual(kept(), [old, running, small, recent, shown, opened], "the chat that was left first goes, and one with a turn in progress stays");
+  assert.equal(app().messages[spoken], undefined);
+  assert.ok(app().chats.some(({ id }) => id === spoken), "it is still in the list");
+  assert.equal(app().drafts[old], "unsent");
+
+  // What arrives for it now is not mistaken for the whole chat.
+  emit({ type: "message.upsert", chatId: spoken, message: { id: "msg_new", chatId: spoken, role: "user", text: "from elsewhere" } });
+  assert.ok(!app().loaded[spoken]);
+  reads.length = 0;
+  await app().loadChat(spoken);
+  assert.deepEqual(reads, [spoken]);
+  assert.deepEqual(app().messages[spoken].map(({ id }) => id), [`msg_${spoken}`]);
 });
 
 it("reserves room for the live browser and control requests when several chat windows are open", async t => {

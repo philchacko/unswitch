@@ -13,11 +13,36 @@ interface ConversationState {
 
 /** Where the words typed on a dock wait until its first message starts a conversation. */
 export const dockDraftKey = (id: string) => `dock:${id}`;
+export const dockDraftKeys = ({ drafts, pendingModels, pendingEfforts }: Pick<ConversationState, "drafts" | "pendingModels" | "pendingEfforts">) =>
+  Object.keys({ ...drafts, ...pendingModels, ...pendingEfforts }).filter(key => key.startsWith(dockDraftKey("")));
 
 function without<T>(items: Record<string, T>, gone: Set<string>): Record<string, T> {
   const next = { ...items };
   for (const id of gone) delete next[id];
   return next;
+}
+
+/** How much text the chats that are not on screen may hold. */
+const MAX_HIDDEN_CHARS = 10_000_000;
+const sizes = new WeakMap<ChatMessage[], number>();
+
+/** A list is replaced when something in it changes, so it is measured once. */
+function charsOf(messages: ChatMessage[]): number {
+  let chars = sizes.get(messages);
+  if (chars === undefined) sizes.set(messages, chars = JSON.stringify(messages).length);
+  return chars;
+}
+
+/** Forgets the messages of the oldest chats above the limit. They are read again when they are opened, and drafts stay. `hidden` starts with the oldest. */
+export function withoutOldest({ loaded, messages }: Pick<ConversationState, "loaded" | "messages">, hidden: string[]): Partial<ConversationState> {
+  let chars = hidden.reduce((sum, id) => sum + charsOf(messages[id] ?? []), 0);
+  const gone = new Set<string>();
+  for (const id of hidden) {
+    if (chars <= MAX_HIDDEN_CHARS) break;
+    chars -= charsOf(messages[id] ?? []);
+    gone.add(id);
+  }
+  return gone.size ? { loaded: without(loaded, gone), messages: without(messages, gone) } : {};
 }
 
 /** Invalidate pending reads and draft rollbacks even if an import later reuses a removed id. */
@@ -69,7 +94,7 @@ export class ConversationCache {
 
   reconcile(state: ConversationState, { chats, projects, tiles = [] }: Pick<Bootstrap, "chats" | "projects" | "tiles">) {
     const live = new Set<string>(["new", ...chats.map(c => c.id), ...projects.map(p => `new:${p.id}`), ...tiles.map(tile => tile.id)]);
-    // The bootstrap doesn't list docks. A dock's words go when the dock is deleted.
+    // The bootstrap doesn't list docks. See `listDocks` in the store.
     const gone = (key: string) => !live.has(key) && !key.startsWith(dockDraftKey(""));
     const keys = new Set([...this.active.keys(), ...Object.keys(state.drafts), ...Object.keys(state.loaded),
       ...Object.keys(state.messages), ...Object.keys(state.pendingModels), ...Object.keys(state.pendingEfforts)]);
