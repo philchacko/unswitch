@@ -1,5 +1,9 @@
 # Release Notes
 
+## Unreleased
+
+- **Events show everything, and can repeat.** Open an event on the Calendar page to see its notes, who takes part and what they answered, how it repeats and a button to join the meeting. Under **Repeats**, make a new event or one in Mac Calendar, iCloud or CalDAV come back every day, week, month or year, or by your own rule, and choose when it stops. New Google Calendar events can repeat too.
+
 ## v0.1.23
 
 - **Start is easier to read.** It opens with eight tiles instead of fifteen: Daily brief, Calendar, Inbox, Chats, Tasks, Files, Notes and Scheduled tasks. Every tile shows its icon and name, and a large number counts what needs you. What waits for your decision is one tile with a short list. The other tiles are under **Add a tile**. If you changed your Start, your tiles stay.
