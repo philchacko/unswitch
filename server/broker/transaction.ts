@@ -22,6 +22,7 @@ import { directChange } from "./change-grants.ts";
 import { BrokerGrants, type PermissionUI } from "./grants.ts";
 import { PreparedConnectorRequests } from "./connector-requests.ts";
 import { authorizeProviderSend } from "./provider-authority.ts";
+import { EVERYWHERE } from "./page-reads.ts";
 import { PERSON_REQUIRED } from "./protocol.ts";
 
 /** Only application content belongs here. Never pass provider authentication fields to a prompt. */
@@ -30,6 +31,8 @@ export function checkApplicationData(value: unknown, vault?: EncryptedVaultStore
   if (finding === "credential") throw new Error("Remove the credential before sending. Saved trust cannot authorize sharing it.");
   if (finding) throw new Error("Cannot safely inspect the outgoing content. Reduce it before sending.");
 }
+
+const SPEECH = { provider: "ElevenLabs", purpose: "Speech synthesis", category: "Text" };
 
 // The standard JPEG compression tables (ITU T.81, tables K.5 and K.6) contain these bytes in
 // order. As text they read as a bot token, so a scan refused nearly every photo.
@@ -129,6 +132,14 @@ export class TransactionReview {
     this.inspect(operation);
     if (origin && use && await this.grants.site(origin, use, page, () => transactionPreview("Browser interaction", { url, operation }), signal)) return;
     await this.confirm("Browser interaction", { url, operation }, signal, this.grants.unattended);
+  }
+
+  /** Whether ElevenLabs gets text in chats without a question to the person first. This never asks. */
+  speechAllowed(): boolean {
+    const enrollment = this.vault.credentialIdentity("elevenlabs");
+    if (this.vault.locked || !enrollment) return false;
+    const ids = [null, EVERYWHERE].map(reach => digest([SPEECH, reach, enrollment]));
+    return this.grants.entries().some(row => ids.includes(row.digest));
   }
 
   private permit(scope: Parameters<BrokerGrants["require"]>[0], enrollment: () => unknown, signal: AbortSignal) {
@@ -381,7 +392,7 @@ export class TransactionReview {
         return; // The adapter resolves the enrolled recipient and actual translated notice first.
       case "http.elevenlabs":
         this.inspect({ path: params.path, body: params.body });
-        if (params.body && !params.apiKeyOverride) return this.permit({ provider: "ElevenLabs", purpose: "Speech synthesis", category: "Text" },
+        if (params.body && !params.apiKeyOverride) return this.permit(SPEECH,
           () => this.vault.credentialIdentity("elevenlabs"), signal);
         return;
       case "http.garmin":

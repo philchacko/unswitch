@@ -125,9 +125,14 @@ export class SpeechPlayer {
     for (const { text, promptLocale, source } of rest ?? []) this.enqueue(text, promptLocale, source, owner);
   }
 
-  /** Clears per-reply local privacy fallback sticky state (for example after trusting ElevenLabs). */
+  /** ElevenLabs is trusted from here on. What is ready but not yet heard was decided before that, so it is asked for again. */
   resetPrivacyFallback(): void {
     this.privateMessageId = null;
+    for (const item of this.items) {
+      if (!item.messageId) continue;
+      item.abort.abort();
+      Object.assign(item, this.request(item));
+    }
   }
 
   /** Stops speaking at once and forgets everything queued. */
@@ -162,24 +167,43 @@ export class SpeechPlayer {
     this.closed = true;
   }
 
+  /** Says it on this computer. Someone who chose ElevenLabs hears the natural voice first, and the computer's own only where that one can't speak. */
   private async localPlayback(text: string, locale: string, signal: AbortSignal): Promise<PreparedAudio> {
+    const natural = this.provider === "elevenlabs" ? kokoroDefaults.get(locale) : undefined;
     const voice = localDeviceVoice(locale);
-    if (voice) return { kind: "device", voice };
-    const localVoice = kokoroDefaults.get(locale);
-    if (this.provider !== "elevenlabs" || !localVoice) return null;
-    const audio = await speak(text, localVoice, signal, "kokoro", undefined, true);
-    return audio?.kind === "buffer" ? { kind: "buffer", buffer: await this.ctx.decodeAudioData(audio.data) } : null;
+    if (natural) {
+      try {
+        const audio = await speak(text, natural, signal, "kokoro", undefined, true);
+        if (audio?.kind === "buffer") return { kind: "buffer", buffer: await this.ctx.decodeAudioData(audio.data) };
+      } catch (err) {
+        if (signal.aborted || !voice) throw err;
+      }
+    }
+    return voice ? { kind: "device", voice } : null;
+  }
+
+  /** A line without a source is one of the app's own, such as a question. ElevenLabs says it when the server knows the phrase. */
+  private async ownPhrase(text: string, promptLocale: string | undefined, locale: string, signal: AbortSignal): Promise<PreparedAudio> {
+    try {
+      const said = await speak(text, this.voice(promptLocale), signal, "elevenlabs", { ownPhrase: true });
+      if (said?.kind === "pcm-stream") return said;
+      if (said?.kind === "buffer") return { kind: "buffer", buffer: await this.ctx.decodeAudioData(said.data) };
+    } catch (err) {
+      // A question has to be heard, also without a connection.
+      if (signal.aborted) throw err;
+    }
+    return this.localPlayback(text, locale, signal);
   }
 
   private async prepare(text: string, promptLocale: string | undefined, signal: AbortSignal, source?: VoicePlaybackSource): Promise<PreparedEntry> {
     const locale = promptLocale ?? this.locale();
     if (
       (promptLocale && this.provider === "none") ||
-      (this.provider === "elevenlabs" && !source) ||
       (this.provider === "kokoro" && !kokoroDefaults.has(locale))
     ) {
       return { audio: await this.localPlayback(text, locale, signal) };
     }
+    if (this.provider === "elevenlabs" && !source) return { audio: await this.ownPhrase(text, promptLocale, locale, signal) };
     const msgId = sourceMessageId(source);
     if (this.provider === "elevenlabs" && msgId && this.privateMessageId === msgId) {
       return { audio: await this.localPlayback(text, locale, signal), localFallback: "privacy" };
@@ -206,16 +230,20 @@ export class SpeechPlayer {
     return { audio: { kind: "buffer", buffer }, localFallback: cloudFallbackReset };
   }
 
+  private request({ text, promptLocale, source }: Line): Pick<Item, "abort" | "audio"> {
+    const abort = new AbortController();
+    const audio = this.prepare(text, promptLocale, abort.signal, source).catch((err: unknown) => {
+      if (!abort.signal.aborted) this.events.onProblem(err instanceof Error ? err.message : t("errors.voiceSpeakFailed"));
+      return { audio: null };
+    });
+    return { abort, audio };
+  }
+
   private fill(): void {
     const limit = this.provider === "elevenlabs" ? 1 : LOOKAHEAD;
     while (this.items.length < limit && this.waiting.length) {
-      const { text, promptLocale, source } = this.waiting.shift()!;
-      const abort = new AbortController();
-      const audio = this.prepare(text, promptLocale, abort.signal, source).catch((err: unknown) => {
-        if (!abort.signal.aborted) this.events.onProblem(err instanceof Error ? err.message : t("errors.voiceSpeakFailed"));
-        return { audio: null };
-      });
-      this.items.push({ text, abort, audio, promptLocale, source, messageId: sourceMessageId(source) });
+      const line = this.waiting.shift()!;
+      this.items.push({ ...line, ...this.request(line), messageId: sourceMessageId(line.source) });
     }
   }
 
@@ -223,11 +251,12 @@ export class SpeechPlayer {
     const generation = this.generation;
     this.playing = true;
     while (this.items.length) {
-      const item = this.items[0];
-      const entry = await item.audio;
-      if (generation !== this.generation) {
+      const item = this.items[0], { audio } = item;
+      const entry = await audio;
+      if (generation !== this.generation || audio !== item.audio) {
         if (entry.audio?.kind === "pcm-stream") void entry.audio.reader.cancel().catch(() => undefined);
-        return;
+        if (generation !== this.generation) return;
+        continue;
       }
       this.items.shift();
       let prepared = entry.audio;

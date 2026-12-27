@@ -89,7 +89,7 @@ export class BrokerGrants {
     return this.requests.run(request, () => withProviderAuthority(check, work));
   }
 
-  private entries(): Entry[] {
+  entries(): Entry[] {
     const raw = this.vault.readBlob<Entry[]>(key);
     if (!Array.isArray(raw) || raw.length > 512) return [];
     return raw.filter(row => row && /^[a-f0-9]{64}$/.test(row.digest) && typeof row.permission?.id === "string" &&
