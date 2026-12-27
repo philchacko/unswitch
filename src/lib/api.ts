@@ -676,11 +676,14 @@ export const api = {
     apiRequest<{ ok: boolean }>("PUT", `/docks/${encodeURIComponent(id)}/editing`, body),
 
   notesFingerprint: () => apiRequest<{ fingerprint: string }>("GET", "/notes/fingerprint"),
-  getNotes: () => apiRequest<{ config: NotesConfig; workspace: NotesWorkspace }>("GET", "/notes"),
+  getNotes: () => apiRequest<{ config: NotesConfig; workspace: NotesWorkspace; fingerprint: string }>("GET", "/notes"),
   readNote: (path: string) => apiRequest<NoteDocument>("GET", `/notes/file?path=${encodeURIComponent(path)}`),
-  /** `version` is the one the edit started from. The save is refused if the note has changed since. */
+  /** Refused when a note with that name is there already. */
+  createNote: (path: string, content: string) =>
+    apiRequest<{ note: NoteDocument; workspace: NotesWorkspace }>("PUT", "/notes/file", { path, content }),
+  /** `version` is the one the edit started from. The save is refused if the note has changed since. A note that is gone has none, and is made again. */
   writeNote: (path: string, content: string, version?: string) =>
-    apiRequest<{ note: NoteDocument; workspace: NotesWorkspace }>("PUT", "/notes/file", { path, content, version }),
+    apiRequest<{ note: NoteDocument }>("PUT", "/notes/file", { path, content, version }),
   createNoteFolder: (path: string) =>
     apiRequest<{ path: string; workspace: NotesWorkspace }>("POST", "/notes/folder", { path }),
   renameNoteEntry: (from: string, to: string) =>
