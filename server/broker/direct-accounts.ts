@@ -41,7 +41,7 @@ import {
   validateMessageId,
   withPreviews,
 } from "./direct-mail-transport.ts";
-import { MAIL_TOO_LARGE, parseReadUids } from "../connectors/direct/mail-rules.ts";
+import { isSignInRefused, MAIL_TOO_LARGE, parseReadUids } from "../connectors/direct/mail-rules.ts";
 import type { DirectAccountSecret } from "../connectors/direct/store.ts";
 import { EncryptedVaultStore } from "../store/credentials.ts";
 import { MAX_STANDARD_BODY_BYTES } from "../security/http-gateway.ts";
@@ -92,10 +92,17 @@ function normalizeProtonBridgeError(err: unknown): Error {
   if (isPermissionRefusal(err)) return err;
   const raw = err instanceof Error ? err.message : String(err);
   if (raw === MAIL_TOO_LARGE) return new Error(raw);
-  if (PROTON_AUTH_ERROR_RE.test(raw)) {
+  if (isSignInRefused(err) || PROTON_AUTH_ERROR_RE.test(raw)) {
     return new Error("Proton Mail Bridge rejected the sign-in. Copy the Bridge email and Bridge password from the Proton Mail Bridge app (not your regular Proton account password).");
   }
   return new Error(PROTON_UNIFORM_CONNECT_ERROR);
+}
+
+/** Only an error's message reaches the runtime, which words it for iCloud and Yahoo. A refused sign-in has to say so there. */
+function mailProblem(app: DirectMailAppId, err: unknown, verifying = false): unknown {
+  if (app === "imap-mail") return normalizeImapError(err, verifying);
+  if (app === "proton-mail") return normalizeProtonBridgeError(err);
+  return isSignInRefused(err) ? new Error("Mail authentication failed.") : err;
 }
 function movesMailServer(params: Record<string, unknown>, existing: DirectAccountSecret | undefined): boolean {
   if (!existing) return false;
@@ -375,9 +382,7 @@ export class DirectAccounts {
       if (app === "imap-mail") await verifyMailSubmission(this.dataDir, app, secret, signal);
       return { ok: true };
     } catch (err) {
-      if (app === "imap-mail") throw normalizeImapError(err, true);
-      if (app === "proton-mail") throw normalizeProtonBridgeError(err);
-      throw err;
+      throw mailProblem(app, err, true);
     }
   }
 
@@ -450,7 +455,7 @@ export class DirectAccounts {
       await client.connect();
       return await originalFiles(client, original);
     } catch (err) {
-      throw app === "imap-mail" ? normalizeImapError(err) : app === "proton-mail" ? normalizeProtonBridgeError(err) : err;
+      throw mailProblem(app, err);
     } finally {
       await client.logout().catch(() => client.close());
     }
@@ -508,9 +513,7 @@ export class DirectAccounts {
           connection.destroy();
         }
       } catch (err) {
-        if (app === "imap-mail") throw normalizeImapError(err);
-        if (app === "proton-mail") throw normalizeProtonBridgeError(err);
-        throw err;
+        throw mailProblem(app, err);
       }
     }
 
@@ -573,9 +576,7 @@ export class DirectAccounts {
       await client.logout().catch(() => client.close());
     }
     } catch (err) {
-      if (app === "imap-mail") throw normalizeImapError(err);
-      if (app === "proton-mail") throw normalizeProtonBridgeError(err);
-      throw err;
+      throw mailProblem(app, err);
     }
   }
 
