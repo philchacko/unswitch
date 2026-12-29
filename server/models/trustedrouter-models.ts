@@ -95,6 +95,9 @@ const headers = { "HTTP-Referer": BRAND.websiteUrl, "X-Title": brandCopy("en").n
 /** TrustedRouter refuses `prompt_cache_retention`, and its Zero Data Retention routes for Claude refuse a one-hour cache. */
 const SHORT_CACHE_ONLY = { supportsLongCacheRetention: false };
 
+/** OpenAI refuses tools together with thinking for this model on Chat Completions, the only API used here. */
+const NO_THINKING = new Set(["openai/gpt-5.4-mini"]);
+
 const isClaude = (id: string) => id.startsWith("anthropic/");
 /** Unswitch asks only Claude to write a cache, which costs 1.25 times the input price. */
 const rates = (id: string, input: number, output: number, cacheRead: number) =>
@@ -108,7 +111,7 @@ function catalog(): Model<"openai-completions">[] {
     if (!base) return [];
     return [{
       type: "chat", id, name: base.name, api: "openai-completions", provider: "trustedrouter", baseUrl: BASE_URL, headers,
-      reasoning: base.reasoning, thinkingLevelMap: base.thinkingLevelMap, input: images ? ["text", "image"] : ["text"], inputLimits: base.inputLimits,
+      reasoning: base.reasoning && !NO_THINKING.has(id), thinkingLevelMap: base.thinkingLevelMap, input: images ? ["text", "image"] : ["text"], inputLimits: base.inputLimits,
       cost: {
         ...rates(id, input, output, cacheRead),
         ...(longPrompt ? { tiers: [{ inputTokensAbove: longPrompt[0], ...rates(id, longPrompt[1], longPrompt[2], longPrompt[3]) }] } : {}),

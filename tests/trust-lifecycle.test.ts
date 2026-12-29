@@ -228,6 +228,8 @@ it("lists TrustedRouter models by what their Zero Data Retention routes offer", 
   for (const id of ["anthropic/claude-opus-4.8", "anthropic/claude-sonnet-5", "qwen/qwen3.5-27b", "mistralai/mistral-small-2603"]) {
     assert.equal(models.has(id), false, id);
   }
+  // OpenAI refuses tools with thinking on Chat Completions for GPT-5.4 Mini, but not for GPT-5.2.
+  assert.deepEqual(["openai/gpt-5.4-mini", "openai/gpt-5.2"].map(id => models.get(id)!.reasoning), [false, true]);
   assert.equal(models.get("deepseek/deepseek-v3.2")!.contextWindow, 131_072, "another route that keeps data fits 163,840");
   // One of the routes for GLM 5.4 takes no images, and TrustedRouter may pick it.
   assert.deepEqual(["anthropic/claude-sonnet-5.5", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.4", "openai/gpt-4o"]
