@@ -17,6 +17,7 @@ import { fileFilterSetup, importRuntime, runBounded } from "../scripts/ci-wsl.mj
 import { passingRun } from "../scripts/ci-tested-tree.mjs";
 import { LONG_POLICY_CHECKS, POLICY_PROOF_INPUTS, policyProofKey } from "../scripts/policy-proof-key.mjs";
 import { shardFiles } from "../scripts/run-tests.mjs";
+import { importImage, launcherForContainer } from "../scripts/smoke-wsl-image.mjs";
 import { checkPiTurn } from "../scripts/smoke-wsl-worker.mjs";
 
 const workflow = name => parse(readFileSync(".github/workflows/" + name + ".yml", "utf8"));
@@ -115,7 +116,7 @@ test("jobs are left out only after a pass on the same files, or for the merge qu
   for (const name of ["test-linux", "test-windows", "approval-regressions", ...MAC_JOBS]) assert.ok([jobs[name].needs].flat().includes("earlier"), name);
   // The scheduled run refreshes these, so the job they wait for must run then too.
   assert.equal(jobs.earlier.if, undefined);
-  for (const name of ["guest-linux", "guest-macos", "policy-verification"]) assert.ok(!leftOut("schedule", {}).includes(name), name);
+  for (const name of ["guest-linux", "guest-macos", "wsl-arm", "policy-verification"]) assert.ok(!leftOut("schedule", {}).includes(name), name);
 
   const step = id => jobs.earlier.steps.find(item => item.id === id);
   const looks = (event_name, ref, release) => evaluate(step("lookup").if, { github: { event_name, ref }, inputs: { release } });
@@ -161,7 +162,7 @@ test("the protected platform checks fail unless their tests passed now or before
     return spawnSync("bash", ["-e", "-c", step.run], { env: { PATH: "/usr/bin:/bin", GITHUB_STEP_SUMMARY: summary,
       ...Object.fromEntries(Object.keys(step.env).map(key => [key, ""])), ...env } }).status;
   };
-  for (const [name, others] of [["linux", ["BUILD", "APPROVALS"]], ["windows", ["BUILD", "RUNTIME"]], ["macos", ["BUILD", "PACKAGE", "POLICY"]]]) {
+  for (const [name, others] of [["linux", ["BUILD", "APPROVALS"]], ["windows", ["BUILD", "RUNTIME", "ARM_RUNTIME"]], ["macos", ["BUILD", "PACKAGE", "POLICY"]]]) {
     assert.equal(jobs[name].steps[0].env.PASSED, "${{ needs.earlier.outputs." + name + "_passed }}");
     const green = Object.fromEntries(others.map(key => [key, "success"]));
     assert.equal(check(name, { ...green, TESTS: "success" }), 0);
@@ -212,7 +213,7 @@ test("the merge queue runs every workflow that reports a protected check", () =>
   for (const name of ["ci", "install-links"]) assert.ok("merge_group" in workflow(name).on, name);
   // Nobody is watching when the queue merges, so a check outside the protected ones must be part of one.
   assert.ok(jobs.macos.needs.includes("policy-verification"));
-  assert.ok(jobs.windows.needs.includes("wsl"));
+  for (const name of ["wsl", "wsl-arm"]) assert.ok(jobs.windows.needs.includes(name), name);
   assert.ok(jobs.linux.needs.includes("approval-regressions"));
 });
 
@@ -327,6 +328,41 @@ test("a release grants CI every permission its jobs ask for", () => {
       assert.equal(level, "read", name);
       assert.equal(qualify.permissions[scope], "read", name + " needs " + scope);
     }
+  }
+});
+
+test("releases build and require the complete ARM64 Windows runtime", { skip: process.platform === "win32" }, t => {
+  const release = workflow("release");
+  assert.ok(release.jobs["build-platform"].strategy.matrix.include.some(
+    item => item.os === "ubuntu-24.04-arm" && item.plat === "linux" && item.arch === "arm64",
+  ));
+  const step = release.jobs.publish.steps.find(item => item.name === "Generate release-manifest.json and SHA256SUMS.txt");
+  const root = fixture(t);
+  for (const name of ["install.sh", "install.ps1"]) cpSync(name, join(root, name));
+  const files = ["app-v1.2.3", "guest-darwin-arm64", "guest-linux-x64", "guest-linux-arm64",
+    "helpers-darwin-arm64", "helpers-linux-x64", "helpers-linux-arm64", "qemu-darwin-arm64",
+    "wsl-x64", "wsl-arm64", "cuda-linux-x64"].map(part => `unswitch-${part}.tar.gz`);
+  for (const file of files) writeFileSync(join(root, file), file);
+  for (const arch of ["x64", "arm64"]) {
+    const file = `unswitch-wsl-${arch}.tar.gz`;
+    writeFileSync(join(root, file + ".sha256"), createHash("sha256").update(file).digest("hex") + "  " + file + "\n");
+  }
+  const run = () => spawnSync("bash", ["-e", "-c", step.run], { cwd: root, encoding: "utf8",
+    env: { ...process.env, GITHUB_WORKSPACE: process.cwd(), GITHUB_REF_NAME: "v1.2.3", REPO_SLUG: "example/repo" } });
+  for (const file of ["unswitch-guest-linux-arm64.tar.gz", "unswitch-helpers-linux-arm64.tar.gz", "unswitch-wsl-arm64.tar.gz"]) {
+    rmSync(join(root, file));
+    assert.notEqual(run().status, 0, file);
+    writeFileSync(join(root, file), file);
+  }
+  writeFileSync(join(root, "unswitch-wsl-arm64.tar.gz"), "corrupt");
+  assert.notEqual(run().status, 0, "corrupt ARM64 WSL archive");
+  writeFileSync(join(root, "unswitch-wsl-arm64.tar.gz"), "unswitch-wsl-arm64.tar.gz");
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  const manifest = JSON.parse(readFileSync(join(root, "release-manifest.json"), "utf8"));
+  for (const key of ["guest-linux-arm64", "helpers-linux-arm64", "wsl-arm64"]) {
+    assert.equal(manifest.assets[key].file, `unswitch-${key}.tar.gz`);
+    assert.equal(manifest.assets[key].sha256, createHash("sha256").update(manifest.assets[key].file).digest("hex"));
   }
 });
 
@@ -538,7 +574,7 @@ test("protected checks retain full platform coverage and independent retry bound
   assert.equal(jobs.macos.name, "macos-latest");
   assert.equal(jobs.linux.name, "ubuntu-24.04");
   assert.deepEqual(jobs.linux.needs, ["earlier", "guest-linux", "test-linux", "approval-regressions"]);
-  assert.deepEqual(jobs.windows.needs, ["earlier", "guest-linux", "test-windows", "wsl"]);
+  assert.deepEqual(jobs.windows.needs, ["earlier", "guest-linux", "test-windows", "wsl", "wsl-arm"]);
   assert.deepEqual(jobs.macos.needs, ["earlier", ...MAC_JOBS]);
   assert.equal(jobs["test-windows"].needs, "earlier");
   assert.deepEqual(jobs["test-linux"].needs, ["earlier", "guest-linux"]);
@@ -607,6 +643,89 @@ test("WSL runs a complete synthetic Pi turn on PRs and releases and fails on ear
   assert.equal(JSON.parse(start.slice(1)).op, "start");
   assert.equal(JSON.parse(reply.slice(1)).op, "reply");
   await assert.rejects(checkPiTurn(worker(frames.slice(0, -1))), assert.AssertionError);
+});
+
+test("one job starts the guest inside the Windows ARM64 image on an ARM machine, before anything merges or is released", () => {
+  const job = jobs["wsl-arm"];
+  assert.match(job["runs-on"], /-arm$/);
+  const [build, download, boot] = ["Build or restore the image", "Download the image of this release",
+    "Boot the packaged guest inside the image and use the policy channel"].map(name => job.steps.find(step => step.name === name));
+  // A release tests the file it publishes, and any other run the image that its own commit builds.
+  assert.equal(build.if, "${{ !inputs.release }}");
+  assert.equal(download.if, "inputs.release");
+  assert.equal(download.with.name, "release-linux-arm64");
+  const published = workflow("release").jobs["build-platform"].steps.at(-1);
+  assert.equal(published.with.name, "release-${{ matrix.plat }}-${{ matrix.arch }}");
+  assert.equal(boot.run, "node scripts/smoke-wsl-image.mjs " + download.with.path);
+  assert.ok(!boot.if && !boot["continue-on-error"] && job.steps.at(-1) === boot);
+
+  // Artifact names say nothing about the architecture, so a second Linux build in the same run must keep its own.
+  assert.equal(build.with.upload, false);
+  const { inputs, runs } = parse(readFileSync(".github/actions/build-guest/action.yml", "utf8"));
+  assert.equal(inputs.upload.default, "true");
+  const uploads = runs.steps.filter(step => step.uses?.startsWith("actions/upload-artifact@"));
+  assert.ok(uploads.length > 0);
+  for (const { name, if: condition } of uploads) {
+    const runsWith = upload => ["Linux", "macOS"].some(os => evaluate(condition, { inputs: { upload }, runner: { os }, github: { event_name: "push" } }));
+    assert.deepEqual([runsWith("true"), runsWith("false")], [true, false], name);
+  }
+});
+
+test("the Windows image runs in a container with every launcher check except the one for a WSL kernel", async t => {
+  const source = readFileSync("packaging/windows/wsl-controller", "utf8");
+  const lines = text => text.split("\n");
+  const launcher = launcherForContainer(source);
+  const removed = lines(source).filter(line => !lines(launcher).includes(line));
+  assert.equal(removed.length, 1);
+  assert.match(removed[0], /osrelease.*fail 1 "unexpected kernel/);
+  assert.equal(lines(launcher).length, lines(source).length - 1);
+  assert.throws(() => launcherForContainer(launcher), /exactly one kernel check/);
+
+  const root = fixture(t);
+  const archive = join(root, "unswitch-wsl-arm64.tar.gz");
+  writeFileSync(archive, "fixture");
+  writeFileSync(archive + ".sha256", "a".repeat(64));
+  await assert.rejects(importImage(root, root, () => assert.fail("unverified import")), /digest mismatch/);
+  writeFileSync(archive + ".sha256", createHash("sha256").update("fixture").digest("hex") + "  archive");
+  const calls = [];
+  const launch = await importImage(root, root, async args => {
+    calls.push(args);
+    return args[0] === "import" ? "sha256:fixture\n" : source;
+  });
+  assert.deepEqual(calls[0], ["import", archive]);
+  assert.deepEqual(calls[1].slice(-3), ["sha256:fixture", "/usr/bin/cat", "/usr/local/libexec/unswitch-gondolin"]);
+  const args = launch("--run");
+  assert.deepEqual(args.slice(-3), ["sha256:fixture", "/usr/local/libexec/unswitch-gondolin", "--run"]);
+  assert.equal(args[args.indexOf("--user") + 1], "unswitch");
+  assert.equal(args[args.indexOf("--network") + 1], "none");
+  assert.ok(!args.includes("--privileged"));
+  const mounted = args[args.indexOf("--volume") + 1].slice(0, -":/usr/local/libexec/unswitch-gondolin:ro".length);
+  assert.equal(readFileSync(mounted, "utf8"), launcher);
+  if (process.platform !== "win32") assert.equal(spawnSync("sh", ["-n", mounted]).status, 0);
+});
+
+test("the guest check follows a guest started by another command, and fails if it stops early or answers wrongly", t => {
+  // Speaks the guest's side of the protocol, up to the given step.
+  const guest = join(fixture(t), "guest.mjs");
+  writeFileSync(guest, `
+    import { createInterface } from "node:readline";
+    const [stdout, last] = process.argv.slice(2);
+    const send = frame => console.log("C" + JSON.stringify(frame));
+    console.log("UNSWITCH-GUEST/1");
+    for await (const line of createInterface({ input: process.stdin })) {
+      if (line === "C+") send({ op: "ready" });
+      else if (JSON.parse(line.slice(1)).op === "exec") {
+        if (last === "exec") process.exit(0);
+        send({ op: "effect", id: 1, effect: "http", payload: { url: "https://example.test/smoke", method: "GET" } });
+      } else send({ op: "exit", code: 0, stdout });
+    }
+  `);
+  const smoke = (...args) => spawnSync(process.execPath, ["scripts/smoke-guest.mjs", process.execPath, guest, ...args], { encoding: "utf8", timeout: 60_000 });
+  const passed = smoke("42\nreviewed");
+  assert.equal(passed.status, 0, passed.stderr);
+  assert.match(passed.stdout, /Packaged guest executed Python/);
+  assert.notEqual(smoke("41\nreviewed").status, 0);
+  assert.notEqual(smoke("42\nreviewed", "exec").status, 0);
 });
 
 test("CodeQL covers both sides of renames and defaults to all languages on ambiguous input", () => {
