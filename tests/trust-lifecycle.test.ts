@@ -150,6 +150,64 @@ it("connects Mistral directly, preserves the saved key after a failed replacemen
   assert.equal(await broker.vault.read(provider), undefined);
 });
 
+it("connects TrustedRouter with a key and requires Zero Data Retention on every request", async t => {
+  resetUser(LOCAL_USER);
+  registerPiProviders();
+  const { broker, sign, prompts } = await start(t, true, "once");
+  t.after(broker.close);
+  const provider = "trustedrouter";
+  const modelId = "anthropic/claude-sonnet-5.5";
+  const target = { provider, id: modelId };
+  const key = "test-key-00005678";
+  const sent: Request[] = [];
+  let refuse = false;
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    sent.push(new Request(input, init));
+    if (refuse) {
+      return Response.json({ error: { message: "No route candidates match the requested provider filters" } }, { status: 400 });
+    }
+    const chunk = { id: "fixture_reply", object: "chat.completion.chunk", model: modelId,
+      choices: [{ index: 0, delta: { role: "assistant", content: "ready" }, finish_reason: "stop" }] };
+    return new Response("data: " + JSON.stringify(chunk) + "\n\ndata: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+  });
+
+  const catalog: ModelInfo[] = await sign("/api/providers/trustedrouter/models", undefined, "GET");
+  assert.deepEqual(catalog.filter(m => m.recommended).map(m => m.id), [modelId]);
+  assert.equal(catalog.slice(0, 7).at(-1)?.id, "trustedrouter/zdr", "every suggested model is in the catalog");
+  assert.ok(catalog.length > 50);
+  assert.deepEqual(knownModel(target), target);
+  assert.equal(modelSupportsVision(target), true);
+  await assert.rejects(broker.client.call("llm.login", { providerId: provider }), /Unsupported LLM provider/);
+
+  const verify = (apiKey?: string) => sign("/api/providers/trustedrouter/verify", { modelId, key: apiKey });
+  const saved = await verify(key);
+  assert.equal(saved.result.ok, true, JSON.stringify(saved.result));
+  assert.equal(JSON.stringify(saved).includes(key), false);
+  refuse = true;
+  const refused = await verify();
+  assert.match(refused.result.problem, /Zero Data Retention/);
+  assert.match(refused.result.hint, /TrustedRouter ZDR/);
+  refuse = false;
+  await sign("/api/chats/trustedrouter-fixture/messages", { destination: target, text });
+  const tools = [{ name: "find_note", description: "Find a note", parameters: { type: "object", properties: {} } }];
+  const reply = await withChatDispatch("trustedrouter-fixture", () => broker.client.call<{ stopReason: string }>("llm.streamSimple",
+    { providerId: provider, modelId, context: { messages: [message], tools }, options: { reasoning: "low" } }));
+  assert.equal(reply.stopReason, "stop");
+  assert.equal(sent.length, 3);
+  const bodies = await Promise.all(sent.map(request => request.json()));
+  for (const [i, body] of bodies.entries()) {
+    assert.equal(sent[i]!.url, "https://api.trustedrouter.com/v1/chat/completions");
+    assert.equal(sent[i]!.headers.get("authorization"), "Bearer " + key);
+    assert.equal(sent[i]!.headers.get("x-title"), "Unswitch");
+    assert.equal(body.model, modelId);
+    assert.deepEqual(body.provider, { zdr: true, data_collection: "deny" });
+    assert.equal(body.store, false);
+  }
+  assert.deepEqual(bodies[2].reasoning, { effort: "low" });
+  assert.equal(bodies[2].tools[0].function.name, "find_note");
+  assert.deepEqual(prompts.map(p => [p.provider, p.model]), [[provider, modelId]]);
+});
+
 it("verifies GPT-6.1 Sol with a saved ChatGPT sign-in, including a slow first response, abort and retry", async t => {
   resetUser(LOCAL_USER);
   registerPiProviders();
