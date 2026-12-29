@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { it, type TestContext } from "node:test";
+import { calculateCost } from "@earendil-works/pi-ai";
 import { Hono } from "hono";
 import { withChatDispatch, withProviderDispatch, withScheduledDispatch } from "../server/broker/client.ts";
 import { knownModel, modelSupportsVision } from "../server/core/providers.ts";
 import { registerPiProviders } from "../server/engine/models.ts";
+import { buildTrustedRouterProvider } from "../server/models/trustedrouter-models.ts";
 import { explainVerifyFailure } from "../server/engine/errors.ts";
 import { providerRoutes } from "../server/routes/providers.ts";
 import { sessionRoutes } from "../server/routes/session.ts";
@@ -191,7 +193,7 @@ it("connects TrustedRouter with a key and requires Zero Data Retention on every 
   await sign("/api/chats/trustedrouter-fixture/messages", { destination: target, text });
   const tools = [{ name: "find_note", description: "Find a note", parameters: { type: "object", properties: {} } }];
   const reply = await withChatDispatch("trustedrouter-fixture", () => broker.client.call<{ stopReason: string }>("llm.streamSimple",
-    { providerId: provider, modelId, context: { messages: [message], tools }, options: { reasoning: "low" } }));
+    { providerId: provider, modelId, context: { messages: [message], tools }, options: { reasoning: "low", cacheRetention: "long" } }));
   assert.equal(reply.stopReason, "stop");
   assert.equal(sent.length, 3);
   const bodies = await Promise.all(sent.map(request => request.json()));
@@ -205,7 +207,37 @@ it("connects TrustedRouter with a key and requires Zero Data Retention on every 
   }
   assert.deepEqual(bodies[2].reasoning, { effort: "low" });
   assert.equal(bodies[2].tools[0].function.name, "find_note");
+  // TrustedRouter answers 501 to prompt_cache_retention, and its Claude routes refuse a cache that lasts an hour.
+  assert.equal("prompt_cache_retention" in bodies[2], false);
+  assert.deepEqual(bodies[2].messages[0].content[0].cache_control, { type: "ephemeral" });
   assert.deepEqual(prompts.map(p => [p.provider, p.model]), [[provider, modelId]]);
+});
+
+it("lists TrustedRouter models by what their Zero Data Retention routes offer", () => {
+  const models = new Map(buildTrustedRouterProvider().getModels().map(m => [m.id, m]));
+  const cost = (id: string, tokens: { input: number; output?: number; cacheRead?: number; cacheWrite?: number }) => {
+    const usage = { output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, ...tokens,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+    return Number(calculateCost(models.get(id)!, usage).total.toFixed(6));
+  };
+  for (const model of models.values()) {
+    assert.equal(model.compat?.supportsLongCacheRetention, false, model.id);
+    assert.ok(model.contextWindow >= 128_000 && model.maxTokens <= model.contextWindow * 0.9, model.id);
+  }
+  // Only a route that keeps data takes tools for the first two. The last two have no allowed route that fits 128K tokens.
+  for (const id of ["anthropic/claude-opus-4.8", "anthropic/claude-sonnet-5", "qwen/qwen3.5-27b", "mistralai/mistral-small-2603"]) {
+    assert.equal(models.has(id), false, id);
+  }
+  assert.equal(models.get("deepseek/deepseek-v3.2")!.contextWindow, 131_072, "another route that keeps data fits 163,840");
+  // One of the routes for GLM 5.4 takes no images, and TrustedRouter may pick it.
+  assert.deepEqual(["anthropic/claude-sonnet-5.5", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.4", "openai/gpt-4o"]
+    .map(id => models.get(id)!.input.includes("image")), [true, true, false, false]);
+
+  assert.equal(cost("moonshotai/kimi-k3.1-pro", { input: 1_000_000, output: 1_000_000 }), 11.394);
+  assert.equal(cost("anthropic/claude-opus-5.5", { input: 0, cacheWrite: 100_000 }), 0.58025, "a cache write costs 1.25 times the input price");
+  assert.equal(cost("anthropic/claude-haiku-5.5", { input: 100_000 }), 0.011605);
+  assert.equal(cost("anthropic/claude-haiku-5.5", { input: 80_000, cacheRead: 80_000, cacheWrite: 80_000 }), 0.109087, "cached tokens count toward a long prompt");
+  assert.equal(cost("x-ai/grok-4.7", { input: 200_000, output: 1_000 }), 0.85666);
 });
 
 it("verifies GPT-6.1 Sol with a saved ChatGPT sign-in, including a slow first response, abort and retry", async t => {
